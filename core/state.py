@@ -158,12 +158,14 @@ class StateEngine:
 
     # ------------------------------------------------------------- state document
     def _vehicle_state(self, depot_id: str, veh: Vehicle, now: float) -> Out:
-        age = self.ingest.age_s(veh.entity_id, now)
-        mult = staleness_multiplier(age if age != float("inf") else 600.0, fresh_s=self.fresh_s)
+        age = self._tele_age(veh, now)               # None until the first battery reading
+        mult = staleness_multiplier(age, fresh_s=self.fresh_s) if age is not None else 1.0
+        departed = bool(veh.sched) and now >= veh.sched["departure_ts"]
         doc = {"v": 1, "kind": "vehicle", "depot_id": depot_id, "entity_id": veh.entity_id,
                "ts": now, "soc": veh.soc, "temp_c": veh.temp_c,
                "cell_imbalance_mv": round(veh.cell_mv, 1), "health": veh.monitor.worst_level,
-               "age_s": round(age, 1) if age != float("inf") else None,
+               "age_s": round(age, 1) if age is not None else None,
+               "awaiting_telemetry": veh.soc is None, "departed": departed,
                "stale_mult": round(mult, 3), "wh_per_km": round(veh.estimator.mean, 1),
                "sigma_wh_per_km": round(veh.estimator.sigma, 1),
                "samples": veh.estimator.samples}
@@ -183,6 +185,11 @@ class StateEngine:
                         cap, soh, stale_mult=mult), 4)
         return (STATE, depot_id, _dump(doc))
 
+    @staticmethod
+    def _tele_age(veh: Vehicle, now: float) -> Optional[float]:
+        """Seconds since the last BATTERY reading (schedule messages don't count)."""
+        return None if veh.soc is None else max(0.0, now - veh.ts)
+
     # ------------------------------------------------------------- silence handling
     def _maybe_sweep(self) -> List[Out]:
         """A bus that goes quiet sends no events, so nothing would ever update its
@@ -193,6 +200,8 @@ class StateEngine:
         self._last_sweep = self.watermark
         out: List[Out] = []
         for veh in self.vehicles.values():
-            if self.ingest.age_s(veh.entity_id, self.watermark) > self.fresh_s:
+            age = self._tele_age(veh, self.watermark)
+            left = bool(veh.sched) and self.watermark >= veh.sched["departure_ts"]
+            if age is not None and age > self.fresh_s and not left:
                 out.append(self._vehicle_state(veh.depot_id, veh, now=self.watermark))
         return out
